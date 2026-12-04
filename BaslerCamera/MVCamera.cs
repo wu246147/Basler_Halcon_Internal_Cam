@@ -4871,6 +4871,9 @@ namespace BaslerCamera
 
         bool _ReverseX;
 
+        /// <summary>静态用户输出源的原始电平，决定 Line1 恢复空闲时使用的反相位。</summary>
+        private bool _line1IdleInverter;
+
 
         /// <summary>
         /// 搜素相机及其信息
@@ -5021,37 +5024,52 @@ namespace BaslerCamera
         }
 
         /// <summary>
-        /// 打开相机，根据相机IP打开
+        /// 打开枚举到的设备，在采集前统一设置自由采集和 Line1 电平输出。
+        /// 只有设备与输出参数均配置成功后才将相机标记为已打开。
         /// </summary>
-        /// <param name="device"></param>
-        /// <returns></returns>
+        /// <param name="device">由 SDK 枚举得到的设备信息，须对应当前选中的相机。</param>
+        /// <returns>打开并配置成功时为真；SDK 操作失败时为假，错误可通过 ErrMsg 查询。</returns>
+        /// <remarks>与采集和关闭操作串行调用。打开或初始化失败时尝试关闭设备并销毁本次创建的句柄。</remarks>
         private bool Open(MV_CC_DEVICE_INFO device)
         {
+            _isOpen = false;
             int nRet = MV_CC_CreateDevice_NET(ref device);
-            if (MvCamera.MV_OK != nRet)
+            if (nRet != MvCamera.MV_OK)
             {
-                _errMsg = "相机创建失败:" + Convert.ToString(nRet, 16);
+                _errMsg = $"相机创建失败：0x{nRet:X8}";
                 return false;
             }
 
-            // ch:打开设备 | en:Open device
-            nRet = MV_CC_OpenDevice_NET();
-            if (MvCamera.MV_OK != nRet)
+            bool deviceOpened = false;
+            try
             {
-                _errMsg = "相机打开失败:" + Convert.ToString(nRet, 16);
-                return false;
-            }
+                nRet = MV_CC_OpenDevice_NET();
+                if (nRet != MvCamera.MV_OK)
+                {
+                    _errMsg = $"相机打开失败：0x{nRet:X8}";
+                    return false;
+                }
 
-            //// ch:注册回调函数 | en:Register image callback
-            //var ImageCallback = new MvCamera.cbOutputExdelegate(ImageCallbackFunc);
-            //nRet = MV_CC_RegisterImageCallBackEx_NET(ImageCallback, IntPtr.Zero);
-            //if (MvCamera.MV_OK != nRet)
-            //{
-            //    _errMsg = "注册回调失败:" + Convert.ToString(nRet, 16);
-            //    return false;
-            //}
-            _isOpen = true;
-            return true;
+                deviceOpened = true;
+                _isOpen = ConfigureFreeRunAndLine1();
+                return _isOpen;
+            }
+            finally
+            {
+                if (!_isOpen)
+                {
+                    if (deviceOpened)
+                    {
+                        nRet = MV_CC_CloseDevice_NET();
+                        if (nRet != MvCamera.MV_OK)
+                            _errMsg += $"；关闭相机失败：0x{nRet:X8}";
+                    }
+
+                    nRet = MV_CC_DestroyDevice_NET();
+                    if (nRet != MvCamera.MV_OK)
+                        _errMsg += $"；销毁相机句柄失败：0x{nRet:X8}";
+                }
+            }
         }
 
         /// <summary>
@@ -5509,482 +5527,255 @@ namespace BaslerCamera
             }
         }
 
+        /// <summary>
+        /// 将已打开的相机设置为连续自由采集，关闭触发，并将 Line1 设为静态电平输出。
+        /// 同时关闭自动曝光，初始化 Line2、帧率控制和图像缓存。
+        /// </summary>
+        /// <returns>全部设置成功时为真；为假时 ErrMsg 记录初始化错误。</returns>
+        /// <remarks>调用时设备须已打开并停止采集。失败前已写入的参数会保留，调用方可重试或关闭设备。</remarks>
         public bool InitSet()
         {
             try
             {
-                if (!SetAcquisitionMode(AcquisitionMode.Continuous))
-                {
-                    return false;
-                }
-                if (!SetTriggerMode(TriggerMode.Off))
-                {
-                    return false;
-                }
-                if (!SetTriggerCacheEnable(true))
-                {
-                    return false;
-                }
-                if (!SetExposureAuto(ExposureAuto.Off))
-                {
-                    return false;
-                }
-                //if (!SetTimestamp(true))
-                //{
-                //    return false;
-                //}
-                //if (!SetFramecounter(true))
-                //{
-                //    return false;
-                //}
-
-                if (!SetLine2Mode(LineMode.Strobe))
-                {
-                    return false;
-                }
-                if (!SetLine1Inverter(false))
-                {
-                    return false;
-                }
-                if (!SetLine2Inverter(false))
-                {
-                    return false;
-                }
-                if (!SetLine1StrobeEnable(false))
-                {
-                    return false;
-                }
-                if (!SetLine2StrobeEnable(false))
-                {
-                    return false;
-                }
-
-                if (!SetAcquisitionFrameRateEnable(true))
-                {
-                    return false;
-                }
-
-                if (!SetImageNodeNum(10))
-                {
-                    return false;
-                }
+                return ConfigureFreeRunAndLine1()
+                    && SetExposureAuto(ExposureAuto.Off)
+                    && SetLine2Mode(LineMode.Strobe)
+                    && SetLine2Inverter(false)
+                    && SetLine2StrobeEnable(false)
+                    && SetAcquisitionFrameRateEnable(true)
+                    && SetImageNodeNum(10);
             }
             catch (Exception ex)
             {
                 _errMsg = ex.Message;
                 return false;
             }
-            return true;
         }
-        public bool InitSet(CamParam param,bool isDebug)
+
+        /// <summary>
+        /// 在自由采集和 Line1 静态电平输出的基础上应用指定的曝光、帧率与图像窗口，
+        /// 启用采集元数据，并按原有相机角色配置 Line2。
+        /// </summary>
+        /// <param name="param">相机参数。Exposure 单位为微秒，Hz 单位为帧每秒，窗口和偏移单位为像素，
+        /// 各值须满足设备节点的取值范围，Key 用于识别 Cam1。传入空值时初始化失败。</param>
+        /// <param name="isDebug">是否使用调试时的 Line2 配置。采集触发和 Line1 在两种配置下使用相同设置。</param>
+        /// <returns>全部设置成功时为真；为假时 ErrMsg 记录初始化错误。</returns>
+        /// <remarks>调用时设备须已打开并停止采集。失败前已写入的参数会保留，调用方可重试或关闭设备。</remarks>
+        public bool InitSet(CamParam param, bool isDebug)
         {
+            if (param == null)
+            {
+                _errMsg = "相机初始化参数不能为空";
+                return false;
+            }
+
             try
             {
-                if (!SetAcquisitionMode(AcquisitionMode.Continuous))
-                {
-                    return false;
-                }
-                if (!SetTriggerMode(TriggerMode.Off))
-                {
-                    return false;
-                }
-                if (!SetTriggerCacheEnable(true))
-                {
-                    return false;
-                }
-                if (!SetExposureAuto(ExposureAuto.Off))
-                {
-                    return false;
-                }
-                if (!SetTimestamp(true))
-                {
-                    return false;
-                }
-                if (!SetFramecounter(true))
+                if (!ConfigureFreeRunAndLine1()
+                    || !SetExposureAuto(ExposureAuto.Off)
+                    || !SetTimestamp(true)
+                    || !SetFramecounter(true)
+                    || !SetExposure(param.Exposure)
+                    || !SetAcquisitionFrameRate(param.Hz)
+                    || !SetAcquisitionFrameRateEnable(true)
+                    || !SetWidth(param.SizeWidth)
+                    || !SetHeight(param.SizeWidth)
+                    || !SetOffsetX(param.OffsetX)
+                    || !SetOffsetY(param.OffsetY)
+                    || !SetImageNodeNum(10))
                 {
                     return false;
                 }
 
-                if (!SetLine2Mode(LineMode.Strobe))
+                if (_manufacturerName == "ChinaVision")
                 {
-                    return false;
-                }
-                if (!SetLine1Inverter(false))
-                {
-                    return false;
-                }
-                if (!SetLine2Inverter(false))
-                {
-                    return false;
-                }
-                if (!SetLine1StrobeEnable(false))
-                {
-                    return false;
-                }
-                if (!SetLine2StrobeEnable(false))
-                {
-                    return false;
-                }
-
-                if (!SetExposure(param.Exposure))
-                {
-                    return false;
-                }
-                if (!SetAcquisitionFrameRate(param.Hz))
-                {
-                    return false;
-                }
-                if (!SetAcquisitionFrameRateEnable(true))
-                {
-                    return false;
-                }
-                if (!SetWidth(param.SizeWidth))
-                {
-                    return false;
-                }
-                if (!SetHeight(param.SizeWidth))
-                {
-                    return false;
-                }
-                if (!SetOffsetX(param.OffsetX))
-                {
-                    return false;
-                }
-                if (!SetOffsetY(param.OffsetY))
-                {
-                    return false;
-                }
-                if (!SetImageNodeNum(10))
-                {
-                    return false;
-                }
-
-                if (isDebug)
-                {
-                    if (_manufacturerName == "Hikrobot"||_manufacturerName == "GEV"||_manufacturerName == "Basler")
+                    // 频闪开关为全局节点。仅保留 Cam1 的 Out1 频闪，Out0 已切换为通用输出。
+                    if (!isDebug && param.Key == "Cam1")
                     {
-                        //触发模式
-                        if (!SetTriggerMode(TriggerMode.Off))
-                        {
-                            return false;
-                        }
-
-                        if (!SetLine2Mode(LineMode.Strobe))
-                        {
-                            return false;
-                        }
-                        if (!SetLine1Inverter(false))
-                        {
-                            return false;
-                        }
-                        if (!SetLine2Inverter(false))
-                        {
-                            return false;
-                        }
-                        if (!SetLine1StrobeEnable(false))
-                        {
-                            return false;
-                        }
-                        if (!SetLine2StrobeEnable(false))
-                        {
-                            return false;
-                        }
+                        return SetEnumValue("StrobeMode", 1)
+                            && SetEnumValue("StrobeEnable", 1)
+                            && SetIntValue("StrobeDelay", 0)
+                            && SetIntValue("StrobeWidth", (long)param.Exposure)
+                            && SetEnumValue("Out1Mod", 0x9);
                     }
-                    else if (_manufacturerName == "ChinaVision")
-                    {
-                        //触发模式
-                        if (!SetTriggerMode(TriggerMode.Off))
-                        {
-                            return false;
-                        }
 
-                        if (!SetEnumValue("Out0Mod", (uint)0x8))//IO模式
-                        {
-                            return false;
-                        }
-                        if (!SetEnumValue("Out1Mod", (uint)0x8))//IO模式
-                        {
-                            return false;
-                        }
-                        if (!SetLine1Inverter(false))
-                        {
-                            return false;
-                        }
-                        if (!SetLine2Inverter(true))
-                        {
-                            return false;
-                        }
-                    }
+                    return SetEnumValue("Out1Mod", 0x8) && SetLine2Inverter(isDebug);
                 }
-                else
-                {
-                    if (_manufacturerName == "Hikrobot"||_manufacturerName == "GEV"||_manufacturerName == "Basler")
-                    {
-                        if (!SetLine2Mode(LineMode.Strobe))
-                        {
-                            return false;
-                        }
-                        if (!SetLine1Inverter(false))
-                        {
-                            return false;
-                        }
-                        if (!SetLine2Inverter(false))
-                        {
-                            return false;
-                        }
-                        if (!SetLine1Source(LineSource.ExposureStartActive))
-                        {
-                            return false;
-                        }
-                        if (!SetLine1StrobeEnable(true))
-                        {
-                            return false;
-                        }
 
-                        if (param.Key == "Cam1")
-                        {
-                            if (!SetLine2Source(LineSource.ExposureStartActive))
-                            {
-                                return false;
-                            }
-                            if (!SetLine2StrobeEnable(true))
-                            {
-                                return false;
-                            }
-                            //触发模式
-                            if (!SetTriggerMode(TriggerMode.Off))
-                            {
-                                return false;
-                            }
-                        }
-                        else if (param.Key == "Cam3")
-                        {
-                            if (!SetLine2StrobeEnable(false))
-                            {
-                                return false;
-                            }
-                            //触发模式
-                            if (!SetTriggerMode(TriggerMode.On))
-                            {
-                                return false;
-                            }
-                            //触发源:软触发 7,line0 0
-                            if (!SetEnumValue("TriggerSource", 0))//line0
-                            {
-                                return false;
-                            }
-                            //触发数量
-                            if (!SetIntValue("AcquisitionBurstFrameCount", 1))
-                            {
-                                return false;
-                            }
-
-                            //触发极性:上升沿 0,下降沿 1,高电平 2,低电平 3
-                            if (!SetEnumValue("TriggerActivation", 0))
-                            {
-                                return false;
-                            }
-                            //触发延迟（us）
-                            if (!SetIntValue("TriggerDelay", 0))
-                            {
-                                return false;
-                            }
-                        }
-                        else
-                        {
-                            if (!SetLine2StrobeEnable(false))
-                            {
-                                return false;
-                            }
-                            //触发模式
-                            if (!SetTriggerMode(TriggerMode.On))
-                            {
-                                return false;
-                            }
-                            //触发源:软触发 7,line0 0
-                            if (!SetEnumValue("TriggerSource", 0))//line0
-                            {
-                                return false;
-                            }
-                            //触发数量
-                            if (!SetIntValue("AcquisitionBurstFrameCount", 1))
-                            {
-                                return false;
-                            }
-
-                            //触发极性:上升沿 0,下降沿 1,高电平 2,低电平 3
-                            if (!SetEnumValue("TriggerActivation", 0))
-                            {
-                                return false;
-                            }
-                            //触发延迟（us）
-                            int time = (int)(1 / param.Hz * 1000 * 1000 / 2);
-                            if (!SetIntValue("TriggerDelay", time))
-                            {
-                                return false;
-                            }
-                        }
-                        if (!SetLine2StrobeEnable(false))
-                        {
-                            return false;
-                        }
-                    }
-                    else if (_manufacturerName == "ChinaVision")
-                    {
-                        #region TriggerControl
-                        //触发模式
-                        if (!SetTriggerMode(TriggerMode.On))
-                        {
-                            return false;
-                        }
-                        //触发间隔
-                        if (!SetIntValue("TriggerInterval", 0))
-                        {
-                            return false;
-                        }
-                        if (!SetEnumValue("StrobeMode", (uint)1))//半自动
-                        {
-                            return false;
-                        }
-                        if (!SetEnumValue("StrobeEnable", (uint)1))//输出使能
-                        {
-                            return false;
-                        }
-                        if (!SetIntValue("StrobeDelay", 0))//输出延时
-                        {
-                            return false;
-                        }
-                        if (!SetIntValue("StrobeWidth", (long)param.Exposure))//输出宽度
-                        {
-                            return false;
-                        }
-
-                        if (param.Key == "Cam1")
-                        {
-                            //触发源:软触发 1,线路1 2
-                            if (!SetEnumValue("TriggerSource", 1))//软触发
-                            {
-                                return false;
-                            }
-                            //触发数量
-                            if (!SetIntValue("TriggerCount", uint.MaxValue))
-                            {
-                                return false;
-                            }
-
-                            //触发极性:上升沿 0x80000000,下降沿 0x00000000,上升或下降沿 0x00000001,HighLevel 0x80000002,LowLevel 0x00000002
-                            if (!SetEnumValue("TriggerActivation", 0x00000000))
-                            {
-                                return false;
-                            }
-                            //ExtTrigJitterTime
-                            if (!SetIntValue("ExtTrigJitterTime", 0))
-                            {
-                                return false;
-                            }
-                            //TriggerStartDelay
-                            if (!SetIntValue("TriggerStartDelay", 0))
-                            {
-                                return false;
-                            }
-                            //触发延迟（us）
-                            if (!SetIntValue("TriggerDelay", 0))
-                            {
-                                return false;
-                            }
-                        }
-                        else
-                        {
-                            //触发源:软触发 1,线路1 2
-                            if (!SetEnumValue("TriggerSource", 2))//Line1
-                            {
-                                return false;
-                            }
-                            //触发数量
-                            if (!SetIntValue("TriggerCount", 1))
-                            {
-                                return false;
-                            }
-
-                            //触发极性:上升沿 0x80000000,下降沿 0x00000000,上升或下降沿 0x00000001,HighLevel 0x80000002,LowLevel 0x00000002
-                            if (!SetEnumValue("TriggerActivation", 0x00000000))
-                            {
-                                return false;
-                            }
-                            //ExtTrigJitterTime
-                            if (!SetIntValue("ExtTrigJitterTime", 0))
-                            {
-                                return false;
-                            }
-
-                            if (param.Key == "Cam3")
-                            {
-                                //TriggerStartDelay
-                                if (!SetIntValue("TriggerStartDelay", 0))
-                                {
-                                    return false;
-                                }
-                            }
-                            else
-                            {
-                                //TriggerStartDelay
-                                //int time = (int)(1 / param.Hz * 1000 * 1000 / 2);
-
-                                int time = (int)500;
-                                if (!SetIntValue("TriggerStartDelay", time))
-                                {
-                                    return false;
-                                }
-                            }
-                            //触发延迟（us）
-                            if (!SetIntValue("TriggerDelay", 0))
-                            {
-                                return false;
-                            }
-                        }
-                        #endregion
-
-                        #region 数字IO控制
-                        //输入
-                        if (!SetEnumValue("In0Mod", (uint)0x1))//触发模式
-                        {
-                            return false;
-                        }
-
-                        //输出
-                        if (!SetEnumValue("Out0Mod", (uint)0x9))//闪光灯模式
-                        {
-                            return false;
-                        }
-
-                        if (param.Key == "Cam1")
-                        {
-                            if (!SetEnumValue("Out1Mod", (uint)0x9))//闪光灯模式
-                            {
-                                return false;
-                            }
-                        }
-                        else
-                        { 
-                            if (!SetEnumValue("Out1Mod", (uint)0x8))//IO模式
-                            {
-                                return false;
-                            }
-                            if (!SetIntValue("GPOut1", 1))//板子默认0是关
-                            {
-                                return false;
-                            }
-                        }
-                        #endregion
-                    }
-                }
+                return SetLine2Mode(LineMode.Strobe)
+                    && SetLine2Inverter(false)
+                    && SetLine2StrobeEnable(false)
+                    && (isDebug || param.Key != "Cam1" || SetLine2Source(LineSource.ExposureStartActive));
             }
             catch (Exception ex)
             {
                 _errMsg = ex.Message;
                 return false;
             }
-            return true;
+        }
+
+        /// <summary>
+        /// 先关闭相机触发并选择连续采集，再将 Line1 切至电平控制并置为空闲电平。
+        /// ChinaVision 的第一路输出使用 Out0 GPIO。带频闪开关的设备直接停用 Line1 频闪，
+        /// 其余 GenICam 设备使用静态用户输出作为反相源。
+        /// </summary>
+        /// <returns>配置全部成功时为真；为假时 ErrMsg 说明失败的节点。</returns>
+        /// <remarks>需要已打开且未开始采集的设备。调用会写入易失性节点，须与设备采集、关闭和其他参数写入串行执行。</remarks>
+        private bool ConfigureFreeRunAndLine1()
+        {
+            if (_manufacturerName == "ChinaVision")
+            {
+                // 第一物理输出对应 Out0。使用通用输出后，对应的 GPOut0 高电平为空闲。
+                return DisableSelectedTrigger()
+                    && SetEnumValue("Out0Mod", 0x8)
+                    && SetLine1Inverter(false);
+            }
+
+            return SetEnumValueByName("AcquisitionMode", "Continuous")
+                && DisableGenicamTriggers()
+                && ConfigureGenicamLine1();
+        }
+
+        /// <summary>
+        /// 遍历设备报告的 TriggerSelector，关闭各选择项的触发，避免遗漏已保存的帧触发。
+        /// 没有选择器的设备直接关闭 TriggerMode，遍历后尝试恢复原选择项。
+        /// </summary>
+        /// <returns>全部触发已关闭且选择器已恢复时为真，节点访问失败时为假。</returns>
+        /// <remarks>设备须处于空闲状态，调用期间不得从其他线程修改节点选择器。</remarks>
+        private bool DisableGenicamTriggers()
+        {
+            const string node = "TriggerSelector";
+            var selectors = new MVCC_ENUMVALUE();
+            int status = MV_CC_GetEnumValue_NET(node, ref selectors);
+            if (IsNodeUnavailable(node, status))
+                return DisableSelectedTrigger();
+            if (status != MvCamera.MV_OK)
+            {
+                _errMsg = $"读取 {node} 失败：0x{status:X8}";
+                return false;
+            }
+
+            bool disabled = DisableSelectedTrigger();
+            bool selectionChanged = false;
+            for (int i = 0; disabled && i < selectors.nSupportedNum; i++)
+            {
+                uint selector = selectors.nSupportValue[i];
+                if (selector == selectors.nCurValue)
+                    continue;
+
+                disabled = SetEnumValue(node, selector);
+                if (disabled)
+                {
+                    selectionChanged = true;
+                    disabled = DisableSelectedTrigger();
+                }
+            }
+
+            string error = _errMsg;
+            if (selectionChanged && !SetEnumValue(node, selectors.nCurValue))
+            {
+                if (!disabled)
+                    _errMsg = error + "；" + _errMsg;
+                return false;
+            }
+
+            return disabled;
+        }
+
+        /// <summary>
+        /// 关闭当前选择项的相机触发。先读回状态，允许已关闭且只读的触发项通过初始化。
+        /// </summary>
+        /// <returns>设备确认触发已关闭时为真；节点读写失败时为假。</returns>
+        private bool DisableSelectedTrigger()
+        {
+            return GetEnumValue("TriggerMode", out uint mode)
+                && (mode == (uint)TriggerMode.Off || SetEnumValue("TriggerMode", (uint)TriggerMode.Off));
+        }
+
+        /// <summary>
+        /// 选择 Line1 并停用曝光频闪。设备未提供独立频闪开关时，选择可用的静态用户输出，
+        /// 读取它的原始电平，只通过 Line1 自身的反相位切换电平，以免改变共享该信号源的其他线路。
+        /// </summary>
+        /// <returns>Line1 已切换到静态控制并处于空闲电平时为真；节点访问失败时为假。</returns>
+        /// <remarks>调用时设备须处于空闲状态，调用期间不得并发写入数字 I/O 选择器和用户输出位。</remarks>
+        private bool ConfigureGenicamLine1()
+        {
+            if (!SetEnumValueByName("LineSelector", "Line1"))
+                return false;
+
+            const string strobeNode = "StrobeEnable";
+            bool strobeEnabled = false;
+            int status = MV_CC_GetBoolValue_NET(strobeNode, ref strobeEnabled);
+            if (status == MvCamera.MV_OK)
+            {
+                if (strobeEnabled && !SetBoolValue(strobeNode, false))
+                    return false;
+                _line1IdleInverter = false;
+            }
+            else if (IsNodeUnavailable(strobeNode, status))
+            {
+                // 不同固件的用户输出编号从 0 或 1 开始，也有机型只提供一个无编号输出。
+                string source = null;
+                foreach (string candidate in new[] { "UserOutput0", "UserOutput1", "UserOutput" })
+                {
+                    status = MV_CC_SetEnumValueByString_NET("LineSource", candidate);
+                    if (status == MvCamera.MV_OK)
+                    {
+                        source = candidate;
+                        break;
+                    }
+                }
+                if (source == null)
+                {
+                    _errMsg = $"Line1 无法选择静态用户输出：0x{status:X8}";
+                    return false;
+                }
+                if (source != "UserOutput" && !SetEnumValueByName("UserOutputSelector", source))
+                    return false;
+                if (!GetBoolValue("UserOutputValue", out _line1IdleInverter))
+                    return false;
+            }
+            else
+            {
+                _errMsg = $"读取 Line1 的 {strobeNode} 失败：0x{status:X8}";
+                return false;
+            }
+
+            return SetLineInverter(_line1IdleInverter);
+        }
+
+        /// <summary>
+        /// 区分固件未提供可选节点与有效节点读写失败，便于选择对应机型的初始化路径。
+        /// </summary>
+        /// <param name="node">读取失败的 GenICam 节点名。</param>
+        /// <param name="status">读取该节点时的 SDK 状态码。</param>
+        /// <returns>确认节点不受支持或当前不可用时为真，其他情况为假。</returns>
+        private bool IsNodeUnavailable(string node, int status)
+        {
+            if (status == MvCamera.MV_E_SUPPORT || status == MvCamera.MV_E_GC_PROPERTY)
+                return true;
+            if (status != MvCamera.MV_E_GC_ACCESS)
+                return false;
+
+            var access = MV_XML_AccessMode.AM_Undefined;
+            return MV_XML_GetNodeAccessMode_NET(node, ref access) == MvCamera.MV_OK
+                && (access == MV_XML_AccessMode.AM_NI || access == MV_XML_AccessMode.AM_NA);
+        }
+
+        /// <summary>
+        /// 按枚举项的符号名设置设备节点，兼容同一功能在不同固件中使用的枚举数值。
+        /// </summary>
+        /// <param name="node">已打开设备上的 GenICam 枚举节点名。</param>
+        /// <param name="value">该节点支持的枚举项符号名，区分大小写。</param>
+        /// <returns>SDK 写入成功时为真；写入失败时为假并更新 ErrMsg。</returns>
+        private bool SetEnumValueByName(string node, string value)
+        {
+            int status = MV_CC_SetEnumValueByString_NET(node, value);
+            if (status == MvCamera.MV_OK)
+                return true;
+
+            _errMsg = $"设置 {node} 为 {value} 失败：0x{status:X8}";
+            return false;
         }
 
         #region 参数获取与设置函数
@@ -6847,42 +6638,21 @@ namespace BaslerCamera
         }
 
         /// <summary>
-        /// 设置线路1反转
+        /// 切换已初始化的 Line1 静态电平。GenICam 设备调整该线路的反相位，
+        /// ChinaVision 设备调整对应 Out0 的低有效 GPIO。
         /// </summary>
-        /// <param name="value"></param>
-        /// <returns></returns>
+        /// <param name="value">为真时切换为激活电平，为假时恢复初始化时的空闲电平。</param>
+        /// <returns>电平设置成功时为真；节点访问失败时为假，错误可通过 ErrMsg 查询。</returns>
+        /// <remarks>设备须已打开，且 Line1 已配置为静态电平输出。数字 I/O 选择和写入应与其他此类操作串行执行。</remarks>
         public bool SetLine1Inverter(bool value)
         {
-            if (_manufacturerName == "Hikrobot"||_manufacturerName == "GEV"||_manufacturerName == "Basler")
-            {
-                if (SetLineSelector(LineSelector.Line1))
-                {
-                    return SetLineInverter(value);
-                }
-                else
-                {
-                    value = false;
-                    return false;
-                }
-            }
-            else if (_manufacturerName == "ChinaVision")
-            {
-                long int_value = 0;
-                if (value)
-                {
-                    int_value = 0;
-                }
-                else
-                {
-                    int_value = 1;
-                }
-                return SetIntValue("GPOut0", int_value);
-            }
-            else
-            {
-                return false;
-            }
+            if (_manufacturerName == "ChinaVision")
+                return SetIntValue("GPOut0", value ? 0 : 1);
+
+            return SetEnumValueByName("LineSelector", "Line1")
+                && SetLineInverter(value != _line1IdleInverter);
         }
+
         /// <summary>
         /// 设置线路2反转
         /// </summary>
